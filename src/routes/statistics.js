@@ -42,12 +42,50 @@ router.get("/overview", (req, res) => {
     )
     .all();
 
+  const deliveryStats = db
+    .prepare(
+      `
+    SELECT
+      delivery_method,
+      COUNT(*) as count,
+      ROUND(CAST(COUNT(*) AS REAL) / CAST((SELECT COUNT(*) FROM orders) AS REAL) * 100, 2) as percentage
+    FROM orders
+    GROUP BY delivery_method
+  `,
+    )
+    .all();
+
+  const deliveryDurationStats = db
+    .prepare(
+      `
+    SELECT
+      COUNT(*) as completed_count,
+      COALESCE(ROUND(AVG(
+        CAST(julianday(COALESCE(delivery_date, picked_up_at, received_at)) AS REAL)
+        - CAST(julianday(created_at) AS REAL)
+      ), 2), 0) as avg_delivery_days,
+      COALESCE(ROUND(AVG(CASE WHEN delivery_method = 'pickup' THEN
+        CAST(julianday(COALESCE(delivery_date, picked_up_at)) AS REAL)
+        - CAST(julianday(created_at) AS REAL)
+      END), 2), 0) as avg_pickup_days,
+      COALESCE(ROUND(AVG(CASE WHEN delivery_method = 'delivery' THEN
+        CAST(julianday(COALESCE(delivery_date, received_at)) AS REAL)
+        - CAST(julianday(created_at) AS REAL)
+      END), 2), 0) as avg_shipping_days
+    FROM orders
+    WHERE status = 'delivered'
+  `,
+    )
+    .get();
+
   res.json({
     code: 0,
     data: {
       summary: stats,
       by_status: statusCounts,
       by_type: typeCounts,
+      delivery_method: deliveryStats,
+      delivery_duration: deliveryDurationStats,
     },
   });
 });
@@ -148,6 +186,114 @@ router.get("/by-type-month", (req, res) => {
     .all(targetYear.toString());
 
   res.json({ code: 0, data: result });
+});
+
+router.get("/delivery", (req, res) => {
+  const { start_date, end_date } = req.query;
+
+  let where = [];
+  let params = [];
+
+  if (start_date) {
+    where.push("DATE(created_at) >= DATE(?)");
+    params.push(start_date);
+  }
+  if (end_date) {
+    where.push("DATE(created_at) <= DATE(?)");
+    params.push(end_date);
+  }
+
+  const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
+
+  const deliveryMethod = db
+    .prepare(
+      `
+    SELECT
+      delivery_method,
+      COUNT(*) as order_count,
+      ROUND(CAST(COUNT(*) AS REAL) / CAST((SELECT COUNT(*) FROM orders ${whereSql}) AS REAL) * 100, 2) as percentage,
+      COALESCE(SUM(total_amount), 0) as total_revenue
+    FROM orders
+    ${whereSql}
+    GROUP BY delivery_method
+    ORDER BY order_count DESC
+  `,
+    )
+    .all(...params);
+
+  const deliveryWhere = [...where];
+  const deliveryParams = [...params];
+  deliveryWhere.push("status = 'delivered'");
+  const deliveryWhereSql = `WHERE ${deliveryWhere.join(" AND ")}`;
+
+  const deliveryDuration = db
+    .prepare(
+      `
+    SELECT
+      COUNT(*) as completed_count,
+      COALESCE(ROUND(AVG(
+        CAST(julianday(COALESCE(delivery_date, picked_up_at, received_at)) AS REAL)
+        - CAST(julianday(created_at) AS REAL)
+      ), 2), 0) as avg_total_days,
+      COALESCE(ROUND(AVG(CASE WHEN delivery_method = 'pickup' THEN
+        CAST(julianday(COALESCE(delivery_date, picked_up_at)) AS REAL)
+        - CAST(julianday(created_at) AS REAL)
+      END), 2), 0) as avg_pickup_days,
+      COALESCE(ROUND(AVG(CASE WHEN delivery_method = 'delivery' THEN
+        CAST(julianday(COALESCE(delivery_date, received_at)) AS REAL)
+        - CAST(julianday(created_at) AS REAL)
+      END), 2), 0) as avg_shipping_days,
+      COALESCE(ROUND(AVG(CASE WHEN delivery_method = 'delivery' AND shipped_at IS NOT NULL THEN
+        CAST(julianday(COALESCE(delivery_date, received_at)) AS REAL)
+        - CAST(julianday(shipped_at) AS REAL)
+      END), 2), 0) as avg_transit_days
+    FROM orders
+    ${deliveryWhereSql}
+  `,
+    )
+    .get(...deliveryParams);
+
+  const logisticsBreakdown = db
+    .prepare(
+      `
+    SELECT
+      logistics_status,
+      COUNT(*) as count
+    FROM orders
+    WHERE delivery_method = 'delivery'
+    ${whereSql !== "" ? "AND " + whereSql.replace("WHERE ", "") : ""}
+    GROUP BY logistics_status
+  `,
+    )
+    .all(...params);
+
+  const pickupBreakdown = db
+    .prepare(
+      `
+    SELECT
+      CASE
+        WHEN status = 'delivered' THEN 'picked_up'
+        WHEN pickup_code IS NOT NULL THEN 'pending_pickup'
+        ELSE 'not_ready'
+      END as pickup_status,
+      COUNT(*) as count
+    FROM orders
+    WHERE delivery_method = 'pickup'
+    ${whereSql !== "" ? "AND " + whereSql.replace("WHERE ", "") : ""}
+    GROUP BY pickup_status
+  `,
+    )
+    .all(...params);
+
+  res.json({
+    code: 0,
+    data: {
+      by_method: deliveryMethod,
+      duration: deliveryDuration,
+      logistics_breakdown: logisticsBreakdown,
+      pickup_breakdown: pickupBreakdown,
+    },
+  });
 });
 
 module.exports = router;

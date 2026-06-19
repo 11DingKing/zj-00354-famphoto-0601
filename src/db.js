@@ -42,6 +42,13 @@ function initSchema() {
       shooting_date TEXT,
       delivery_date TEXT,
       remark TEXT,
+      pickup_code TEXT,
+      picked_up_at TEXT,
+      tracking_no TEXT,
+      shipping_company TEXT,
+      logistics_status TEXT DEFAULT 'pending',
+      shipped_at TEXT,
+      received_at TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
       updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
       FOREIGN KEY (photo_type_code) REFERENCES photo_types(code)
@@ -107,6 +114,25 @@ function initSchema() {
   );
   Object.entries(includedCounts).forEach(([code, count]) => {
     updateStmt.run(count, code);
+  });
+
+  const orderCols = db
+    .prepare("PRAGMA table_info(orders)")
+    .all()
+    .map((c) => c.name);
+  const newOrderCols = [
+    ["pickup_code", "TEXT"],
+    ["picked_up_at", "TEXT"],
+    ["tracking_no", "TEXT"],
+    ["shipping_company", "TEXT"],
+    ["logistics_status", "TEXT DEFAULT 'pending'"],
+    ["shipped_at", "TEXT"],
+    ["received_at", "TEXT"],
+  ];
+  newOrderCols.forEach(([col, def]) => {
+    if (!orderCols.includes(col)) {
+      db.exec(`ALTER TABLE orders ADD COLUMN ${col} ${def}`);
+    }
   });
 }
 

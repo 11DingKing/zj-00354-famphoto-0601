@@ -20,6 +20,8 @@ const STATUS_FLOW = {
   delivered: [],
 };
 
+const VALID_LOGISTICS_STATUSES = ["pending", "shipped", "in_transit", "delivered"];
+
 function generateOrderNo() {
   const now = new Date();
   const dateStr =
@@ -28,6 +30,10 @@ function generateOrderNo() {
     now.getDate().toString().padStart(2, "0");
   const random = Math.floor(Math.random() * 9000 + 1000);
   return `DD${dateStr}${random}`;
+}
+
+function generatePickupCode() {
+  return Math.floor(100000 + Math.random() * 900000).toString();
 }
 
 function getOrderById(id) {
@@ -64,6 +70,7 @@ router.get("/", (req, res) => {
   const {
     status,
     photo_type_code,
+    delivery_method,
     keyword,
     page = 1,
     page_size = 20,
@@ -81,11 +88,21 @@ router.get("/", (req, res) => {
     where.push("o.photo_type_code = ?");
     params.push(photo_type_code);
   }
+  if (delivery_method) {
+    where.push("o.delivery_method = ?");
+    params.push(delivery_method);
+  }
   if (keyword) {
     where.push(
-      "(o.customer_name LIKE ? OR o.customer_phone LIKE ? OR o.order_no LIKE ?)",
+      "(o.customer_name LIKE ? OR o.customer_phone LIKE ? OR o.order_no LIKE ? OR o.pickup_code LIKE ? OR o.tracking_no LIKE ?)",
     );
-    params.push(`%${keyword}%`, `%${keyword}%`, `%${keyword}%`);
+    params.push(
+      `%${keyword}%`,
+      `%${keyword}%`,
+      `%${keyword}%`,
+      `%${keyword}%`,
+      `%${keyword}%`,
+    );
   }
 
   const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
@@ -148,6 +165,10 @@ router.post("/", (req, res) => {
 
   if (!customer_name || !customer_phone || !photo_type_code) {
     return res.status(400).json({ code: 1, message: "缺少必要参数" });
+  }
+
+  if (delivery_method === "delivery" && !delivery_address) {
+    return res.status(400).json({ code: 1, message: "寄送订单必须填写寄送地址" });
   }
 
   const pt = db
@@ -251,21 +272,332 @@ router.put("/:id/status", (req, res) => {
   const tx = db.transaction(() => {
     let sets = "updated_at = datetime('now', 'localtime')";
     const params = [status];
-    if (status === "delivered") {
+
+    if (status === "to_pickup") {
+      if (order.delivery_method === "pickup") {
+        const pickupCode = order.pickup_code || generatePickupCode();
+        sets += ", pickup_code = ?, logistics_status = 'pending'";
+        params.push(pickupCode);
+        db.prepare(
+          `INSERT INTO order_logs (order_id, from_status, to_status, remark)
+           VALUES (?, ?, ?, ?)`,
+        ).run(orderId, order.status, status, `产品制作完成，生成取件码：${pickupCode}`);
+      } else {
+        sets += ", logistics_status = 'pending'";
+        db.prepare(
+          `INSERT INTO order_logs (order_id, from_status, to_status, remark)
+           VALUES (?, ?, ?, ?)`,
+        ).run(orderId, order.status, status, "产品制作完成，待发货");
+      }
+    } else if (status === "delivered") {
       sets += ", delivery_date = datetime('now', 'localtime')";
+      if (order.delivery_method === "pickup") {
+        sets += ", picked_up_at = datetime('now', 'localtime')";
+      } else {
+        sets +=
+          ", logistics_status = 'delivered', received_at = datetime('now', 'localtime')";
+      }
+      db.prepare(
+        `INSERT INTO order_logs (order_id, from_status, to_status, remark)
+         VALUES (?, ?, ?, ?)`,
+      ).run(
+        orderId,
+        order.status,
+        status,
+        remark || (order.delivery_method === "pickup" ? "客户已取件" : "客户已签收"),
+      );
+    } else {
+      db.prepare(
+        `INSERT INTO order_logs (order_id, from_status, to_status, remark)
+         VALUES (?, ?, ?, ?)`,
+      ).run(orderId, order.status, status, remark || null);
     }
 
-    db.prepare(`UPDATE orders SET status = ?, ${sets} WHERE id = ?`).run(
-      ...params,
-      orderId,
-    );
+    if (status !== "to_pickup" && status !== "delivered") {
+      db.prepare(`UPDATE orders SET status = ?, ${sets} WHERE id = ?`).run(
+        ...params,
+        orderId,
+      );
+    } else {
+      db.prepare(`UPDATE orders SET status = ?, ${sets} WHERE id = ?`).run(
+        ...params,
+        orderId,
+      );
+    }
+  });
+
+  try {
+    tx();
+    res.json({ code: 0, data: getOrderById(orderId) });
+  } catch (e) {
+    res.status(500).json({ code: 1, message: e.message });
+  }
+});
+
+router.post("/:id/ship", (req, res) => {
+  const { tracking_no, shipping_company, remark } = req.body;
+  const orderId = req.params.id;
+
+  const order = db.prepare("SELECT * FROM orders WHERE id = ?").get(orderId);
+  if (!order) {
+    return res.status(404).json({ code: 1, message: "订单不存在" });
+  }
+
+  if (order.delivery_method !== "delivery") {
+    return res.status(400).json({ code: 1, message: "仅寄送订单可标记发货" });
+  }
+
+  if (order.status !== "to_pickup") {
+    return res
+      .status(400)
+      .json({ code: 1, message: "当前订单状态不可发货，请先确认产品制作完成" });
+  }
+
+  if (!tracking_no || !shipping_company) {
+    return res.status(400).json({ code: 1, message: "快递单号和快递公司为必填项" });
+  }
+
+  const tx = db.transaction(() => {
+    db.prepare(
+      `
+      UPDATE orders SET
+        tracking_no = ?,
+        shipping_company = ?,
+        logistics_status = 'shipped',
+        shipped_at = datetime('now', 'localtime'),
+        updated_at = datetime('now', 'localtime')
+      WHERE id = ?
+    `,
+    ).run(tracking_no, shipping_company, orderId);
 
     db.prepare(
       `
       INSERT INTO order_logs (order_id, from_status, to_status, remark)
       VALUES (?, ?, ?, ?)
     `,
-    ).run(orderId, order.status, status, remark || null);
+    ).run(
+      orderId,
+      order.status,
+      order.status,
+      remark ||
+        `已发货：${shipping_company}，单号：${tracking_no}`,
+    );
+  });
+
+  try {
+    tx();
+    res.json({ code: 0, data: getOrderById(orderId) });
+  } catch (e) {
+    res.status(500).json({ code: 1, message: e.message });
+  }
+});
+
+router.put("/:id/logistics", (req, res) => {
+  const { logistics_status, remark } = req.body;
+  const orderId = req.params.id;
+
+  if (!VALID_LOGISTICS_STATUSES.includes(logistics_status)) {
+    return res.status(400).json({ code: 1, message: "无效的物流状态" });
+  }
+
+  const order = db.prepare("SELECT * FROM orders WHERE id = ?").get(orderId);
+  if (!order) {
+    return res.status(404).json({ code: 1, message: "订单不存在" });
+  }
+
+  if (order.delivery_method !== "delivery") {
+    return res.status(400).json({ code: 1, message: "仅寄送订单有物流状态" });
+  }
+
+  const tx = db.transaction(() => {
+    let sets =
+      "logistics_status = ?, updated_at = datetime('now', 'localtime')";
+    const params = [logistics_status];
+
+    if (logistics_status === "delivered") {
+      sets +=
+        ", received_at = datetime('now', 'localtime'), status = 'delivered', delivery_date = datetime('now', 'localtime')";
+    }
+
+    db.prepare(`UPDATE orders SET ${sets} WHERE id = ?`).run(...params, orderId);
+
+    const statusLabel = {
+      pending: "待发货",
+      shipped: "已发货",
+      in_transit: "运输中",
+      delivered: "已签收",
+    };
+
+    db.prepare(
+      `
+      INSERT INTO order_logs (order_id, from_status, to_status, remark)
+      VALUES (?, ?, ?, ?)
+    `,
+    ).run(
+      orderId,
+      order.status,
+      logistics_status === "delivered" ? "delivered" : order.status,
+      remark || `物流状态更新为：${statusLabel[logistics_status]}`,
+    );
+  });
+
+  try {
+    tx();
+    res.json({ code: 0, data: getOrderById(orderId) });
+  } catch (e) {
+    res.status(500).json({ code: 1, message: e.message });
+  }
+});
+
+router.post("/:id/receive", (req, res) => {
+  const { remark } = req.body;
+  const orderId = req.params.id;
+
+  const order = db.prepare("SELECT * FROM orders WHERE id = ?").get(orderId);
+  if (!order) {
+    return res.status(404).json({ code: 1, message: "订单不存在" });
+  }
+
+  if (order.delivery_method !== "delivery") {
+    return res.status(400).json({ code: 1, message: "仅寄送订单可标记签收" });
+  }
+
+  if (order.logistics_status === "pending") {
+    return res.status(400).json({ code: 1, message: "该订单尚未发货，无法签收" });
+  }
+
+  if (order.status === "delivered") {
+    return res.json({ code: 0, data: getOrderById(orderId) });
+  }
+
+  const tx = db.transaction(() => {
+    db.prepare(
+      `
+      UPDATE orders SET
+        status = 'delivered',
+        logistics_status = 'delivered',
+        received_at = datetime('now', 'localtime'),
+        delivery_date = datetime('now', 'localtime'),
+        updated_at = datetime('now', 'localtime')
+      WHERE id = ?
+    `,
+    ).run(orderId);
+
+    db.prepare(
+      `
+      INSERT INTO order_logs (order_id, from_status, to_status, remark)
+      VALUES (?, ?, ?, ?)
+    `,
+    ).run(orderId, order.status, "delivered", remark || "客户已签收");
+  });
+
+  try {
+    tx();
+    res.json({ code: 0, data: getOrderById(orderId) });
+  } catch (e) {
+    res.status(500).json({ code: 1, message: e.message });
+  }
+});
+
+router.post("/:id/generate-pickup-code", (req, res) => {
+  const orderId = req.params.id;
+
+  const order = db.prepare("SELECT * FROM orders WHERE id = ?").get(orderId);
+  if (!order) {
+    return res.status(404).json({ code: 1, message: "订单不存在" });
+  }
+
+  if (order.delivery_method !== "pickup") {
+    return res.status(400).json({ code: 1, message: "仅自取订单可生成取件码" });
+  }
+
+  if (order.status !== "to_pickup" && order.status !== "producing") {
+    return res
+      .status(400)
+      .json({ code: 1, message: "当前状态不可生成取件码" });
+  }
+
+  if (order.status === "delivered") {
+    return res.status(400).json({ code: 1, message: "订单已完成，无需生成取件码" });
+  }
+
+  const pickupCode = generatePickupCode();
+
+  const tx = db.transaction(() => {
+    db.prepare(
+      `
+      UPDATE orders SET
+        pickup_code = ?,
+        updated_at = datetime('now', 'localtime')
+      WHERE id = ?
+    `,
+    ).run(pickupCode, orderId);
+
+    db.prepare(
+      `
+      INSERT INTO order_logs (order_id, from_status, to_status, remark)
+      VALUES (?, ?, ?, ?)
+    `,
+    ).run(orderId, order.status, order.status, `生成取件码：${pickupCode}`);
+  });
+
+  try {
+    tx();
+    res.json({ code: 0, data: { pickup_code: pickupCode, order: getOrderById(orderId) } });
+  } catch (e) {
+    res.status(500).json({ code: 1, message: e.message });
+  }
+});
+
+router.post("/:id/verify-pickup", (req, res) => {
+  const { pickup_code, remark } = req.body;
+  const orderId = req.params.id;
+
+  const order = db.prepare("SELECT * FROM orders WHERE id = ?").get(orderId);
+  if (!order) {
+    return res.status(404).json({ code: 1, message: "订单不存在" });
+  }
+
+  if (order.delivery_method !== "pickup") {
+    return res.status(400).json({ code: 1, message: "仅自取订单可核销取件" });
+  }
+
+  if (order.status === "delivered") {
+    return res.json({ code: 0, data: getOrderById(orderId) });
+  }
+
+  if (order.status !== "to_pickup") {
+    return res
+      .status(400)
+      .json({ code: 1, message: "当前订单状态不可取件，请先确认产品制作完成" });
+  }
+
+  if (!order.pickup_code) {
+    return res.status(400).json({ code: 1, message: "该订单尚未生成取件码" });
+  }
+
+  if (!pickup_code || pickup_code !== order.pickup_code) {
+    return res.status(400).json({ code: 1, message: "取件码错误" });
+  }
+
+  const tx = db.transaction(() => {
+    db.prepare(
+      `
+      UPDATE orders SET
+        status = 'delivered',
+        picked_up_at = datetime('now', 'localtime'),
+        delivery_date = datetime('now', 'localtime'),
+        updated_at = datetime('now', 'localtime')
+      WHERE id = ?
+    `,
+    ).run(orderId);
+
+    db.prepare(
+      `
+      INSERT INTO order_logs (order_id, from_status, to_status, remark)
+      VALUES (?, ?, ?, ?)
+    `,
+    ).run(orderId, order.status, "delivered", remark || "取件码核销成功，客户已取件");
   });
 
   try {

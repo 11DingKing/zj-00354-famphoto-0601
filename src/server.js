@@ -40,12 +40,22 @@ app.get("/", (req, res) => {
         select_photos: "PUT /api/orders/:id/select",
         add_extra: "POST /api/orders/:id/extra",
         pay: "PUT /api/orders/:id/pay",
+        ship: "POST /api/orders/:id/ship (寄送订单-标记发货)",
+        update_logistics:
+          "PUT /api/orders/:id/logistics (寄送订单-更新物流状态)",
+        receive: "POST /api/orders/:id/receive (寄送订单-标记签收)",
+        generate_pickup_code:
+          "POST /api/orders/:id/generate-pickup-code (自取订单-生成取件码)",
+        verify_pickup:
+          "POST /api/orders/:id/verify-pickup (自取订单-凭码核销取件)",
       },
       statistics: {
-        overview: "GET /api/statistics/overview",
+        overview: "GET /api/statistics/overview (含交付方式占比与平均交付天数)",
         by_type: "GET /api/statistics/by-type",
         by_month: "GET /api/statistics/by-month",
         by_type_month: "GET /api/statistics/by-type-month",
+        delivery:
+          "GET /api/statistics/delivery (交付方式占比、平均交付时长、物流/取件进度分布)",
       },
     },
   });
