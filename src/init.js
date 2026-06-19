@@ -12,8 +12,8 @@ function seedData() {
   }
 
   const insertPhotoType = db.prepare(`
-    INSERT INTO photo_types (code, name, base_cost, extra_print_price, description)
-    VALUES (?, ?, ?, ?, ?)
+    INSERT INTO photo_types (code, name, base_cost, extra_print_price, included_count, description)
+    VALUES (?, ?, ?, ?, ?, ?)
   `);
 
   insertPhotoType.run(
@@ -21,6 +21,7 @@ function seedData() {
     "证件照",
     50,
     15,
+    2,
     "黑白/彩色证件照，含标准冲印",
   );
   insertPhotoType.run(
@@ -28,6 +29,7 @@ function seedData() {
     "宝宝百天照",
     399,
     30,
+    8,
     "宝宝百天照套餐，含服装2套",
   );
   insertPhotoType.run(
@@ -35,6 +37,7 @@ function seedData() {
     "全家福",
     599,
     40,
+    12,
     "全家福套餐，含服装3套",
   );
 
@@ -170,10 +173,10 @@ function seedData() {
       photo_type_code: "id_photo",
       status: "producing",
       base_amount: 50,
-      extra_print_count: 4,
-      extra_amount: 60,
-      total_amount: 110,
-      paid_amount: 110,
+      extra_print_count: 7,
+      extra_amount: 105,
+      total_amount: 155,
+      paid_amount: 155,
       delivery_method: "pickup",
       shooting_date: "2026-06-14 11:00",
       remark: "简历用证件照",
@@ -185,11 +188,11 @@ function seedData() {
       customer_phone: "13800138007",
       photo_type_code: "family_photo",
       status: "producing",
-      base_amount: 797,
+      base_amount: 798,
       extra_print_count: 5,
       extra_amount: 200,
-      total_amount: 997,
-      paid_amount: 997,
+      total_amount: 998,
+      paid_amount: 998,
       delivery_method: "delivery",
       shooting_date: "2026-06-13 14:00",
       remark: "结婚十周年纪念",
@@ -208,11 +211,11 @@ function seedData() {
       customer_phone: "13800138008",
       photo_type_code: "baby_photo",
       status: "to_pickup",
-      base_amount: 399,
+      base_amount: 478,
       extra_print_count: 8,
       extra_amount: 240,
-      total_amount: 639,
-      paid_amount: 639,
+      total_amount: 718,
+      paid_amount: 718,
       delivery_method: "pickup",
       shooting_date: "2026-06-12 09:30",
       remark: "宝宝半岁照",
@@ -332,9 +335,14 @@ function seedData() {
         order.status,
       )
     ) {
-      const sampleCount = order.photo_type_code === "id_photo" ? 3 : 15;
+      const pt = db
+        .prepare("SELECT included_count FROM photo_types WHERE code = ?")
+        .get(order.photo_type_code);
+      const includedCount = pt ? pt.included_count : 0;
+      const sampleCount =
+        order.photo_type_code === "id_photo" ? 3 : includedCount + 5;
       for (let i = 1; i <= sampleCount; i++) {
-        const isSelected = i <= (order.photo_type_code === "id_photo" ? 1 : 6);
+        const isSelected = i <= includedCount;
         insertSample.run(
           orderId,
           `/samples/order_${orderId}_${i}.jpg`,

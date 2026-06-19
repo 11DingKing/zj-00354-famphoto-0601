@@ -34,7 +34,7 @@ function getOrderById(id) {
   const order = db
     .prepare(
       `
-    SELECT o.*, pt.name as photo_type_name, pt.extra_print_price,
+    SELECT o.*, pt.name as photo_type_name, pt.extra_print_price, pt.included_count,
       od.spec, od.bg_color, od.print_copies, od.people_count, od.outfit_count,
       od.need_album, od.need_frame, od.album_price, od.frame_price
     FROM orders o
@@ -325,7 +325,7 @@ router.put("/:id/select", (req, res) => {
     return res.status(400).json({ code: 1, message: "当前状态不可选片" });
   }
 
-  const includedCount = order.photo_type_code === "id_photo" ? 1 : 6;
+  const includedCount = order.included_count || 0;
   const extraPrintPrice = order.extra_print_price;
 
   const tx = db.transaction(() => {

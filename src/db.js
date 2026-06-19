@@ -1,17 +1,17 @@
-const Database = require('better-sqlite3');
-const path = require('path');
-const fs = require('fs');
+const Database = require("better-sqlite3");
+const path = require("path");
+const fs = require("fs");
 
-const dataDir = path.join(__dirname, '..', 'data');
+const dataDir = path.join(__dirname, "..", "data");
 if (!fs.existsSync(dataDir)) {
   fs.mkdirSync(dataDir, { recursive: true });
 }
 
-const dbPath = path.join(dataDir, 'famphoto.db');
+const dbPath = path.join(dataDir, "famphoto.db");
 const db = new Database(dbPath);
 
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
+db.pragma("journal_mode = WAL");
+db.pragma("foreign_keys = ON");
 
 function initSchema() {
   db.exec(`
@@ -21,6 +21,7 @@ function initSchema() {
       name TEXT NOT NULL,
       base_cost REAL NOT NULL DEFAULT 0,
       extra_print_price REAL NOT NULL DEFAULT 0,
+      included_count INTEGER NOT NULL DEFAULT 0,
       description TEXT
     );
 
@@ -85,6 +86,28 @@ function initSchema() {
     CREATE INDEX IF NOT EXISTS idx_orders_photo_type ON orders(photo_type_code);
     CREATE INDEX IF NOT EXISTS idx_orders_created_at ON orders(created_at);
   `);
+
+  const cols = db
+    .prepare("PRAGMA table_info(photo_types)")
+    .all()
+    .map((c) => c.name);
+  if (!cols.includes("included_count")) {
+    db.exec(
+      "ALTER TABLE photo_types ADD COLUMN included_count INTEGER NOT NULL DEFAULT 0",
+    );
+  }
+
+  const includedCounts = {
+    id_photo: 2,
+    baby_photo: 8,
+    family_photo: 12,
+  };
+  const updateStmt = db.prepare(
+    "UPDATE photo_types SET included_count = ? WHERE code = ? AND (included_count IS NULL OR included_count = 0)",
+  );
+  Object.entries(includedCounts).forEach(([code, count]) => {
+    updateStmt.run(count, code);
+  });
 }
 
 module.exports = { db, initSchema };
