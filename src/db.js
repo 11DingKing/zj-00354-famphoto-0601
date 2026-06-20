@@ -1,6 +1,7 @@
 const Database = require("better-sqlite3");
 const path = require("path");
 const fs = require("fs");
+const { getAllIncludedCounts } = require("./config/photoTypes");
 
 const dataDir = path.join(__dirname, "..", "data");
 if (!fs.existsSync(dataDir)) {
@@ -104,11 +105,7 @@ function initSchema() {
     );
   }
 
-  const includedCounts = {
-    id_photo: 2,
-    baby_photo: 8,
-    family_photo: 12,
-  };
+  const includedCounts = getAllIncludedCounts();
   const updateStmt = db.prepare(
     "UPDATE photo_types SET included_count = ? WHERE code = ? AND (included_count IS NULL OR included_count = 0)",
   );

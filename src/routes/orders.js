@@ -1,5 +1,6 @@
 const express = require("express");
 const { db } = require("../db");
+const { getOrderById, recalculateOrderTotal } = require("../services/pricing");
 
 const router = express.Router();
 
@@ -39,76 +40,6 @@ function generateOrderNo() {
 
 function generatePickupCode() {
   return Math.floor(100000 + Math.random() * 900000).toString();
-}
-
-function getOrderById(id) {
-  const order = db
-    .prepare(
-      `
-    SELECT o.*, pt.name as photo_type_name, pt.base_cost, pt.extra_print_price, pt.included_count,
-      od.spec, od.bg_color, od.print_copies, od.people_count, od.outfit_count,
-      od.need_album, od.need_frame, od.album_price, od.frame_price
-    FROM orders o
-    LEFT JOIN photo_types pt ON o.photo_type_code = pt.code
-    LEFT JOIN order_details od ON o.id = od.order_id
-    WHERE o.id = ?
-  `,
-    )
-    .get(id);
-  return order;
-}
-
-function recalculateOrderTotal(orderId) {
-  const order = getOrderById(orderId);
-  if (!order) return;
-
-  const baseAmount =
-    order.base_cost + (order.album_price || 0) + (order.frame_price || 0);
-
-  const samples = db
-    .prepare("SELECT * FROM sample_photos WHERE order_id = ?")
-    .all(orderId);
-
-  const includedCount = order.included_count || 0;
-  let selectedCount = 0;
-  let extraPrintFromSelection = 0;
-
-  samples.forEach((s) => {
-    if (s.is_selected) {
-      selectedCount++;
-      if (s.print_count > 1) {
-        extraPrintFromSelection += s.print_count - 1;
-      }
-    }
-  });
-
-  const selectionExtra = Math.max(0, selectedCount - includedCount);
-  const selectionExtraCount = selectionExtra + extraPrintFromSelection;
-  const manualExtra = order.manual_extra_count || 0;
-  const totalExtraCount = selectionExtraCount + manualExtra;
-  const extraAmount = totalExtraCount * order.extra_print_price;
-  const totalAmount = baseAmount + extraAmount;
-
-  let paidAmount = order.paid_amount;
-  if (paidAmount > totalAmount) {
-    paidAmount = totalAmount;
-  }
-
-  db.prepare(
-    `
-    UPDATE orders SET
-      base_amount = ?, extra_print_count = ?, extra_amount = ?, total_amount = ?,
-      paid_amount = ?, updated_at = datetime('now', 'localtime')
-    WHERE id = ?
-  `,
-  ).run(
-    baseAmount,
-    totalExtraCount,
-    extraAmount,
-    totalAmount,
-    paidAmount,
-    orderId,
-  );
 }
 
 router.get("/", (req, res) => {

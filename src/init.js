@@ -1,4 +1,9 @@
 const { db, initSchema } = require("./db");
+const {
+  getAllPhotoTypes,
+  getSampleCount,
+  getDefaultPrintCount,
+} = require("./config/photoTypes");
 
 function seedData() {
   initSchema();
@@ -16,30 +21,16 @@ function seedData() {
     VALUES (?, ?, ?, ?, ?, ?)
   `);
 
-  insertPhotoType.run(
-    "id_photo",
-    "证件照",
-    50,
-    15,
-    2,
-    "黑白/彩色证件照，含标准冲印",
-  );
-  insertPhotoType.run(
-    "baby_photo",
-    "宝宝百天照",
-    399,
-    30,
-    8,
-    "宝宝百天照套餐，含服装2套",
-  );
-  insertPhotoType.run(
-    "family_photo",
-    "全家福",
-    599,
-    40,
-    12,
-    "全家福套餐，含服装3套",
-  );
+  getAllPhotoTypes().forEach((pt) => {
+    insertPhotoType.run(
+      pt.code,
+      pt.name,
+      pt.base_cost,
+      pt.extra_print_price,
+      pt.included_count,
+      pt.description,
+    );
+  });
 
   const insertOrder = db.prepare(`
     INSERT INTO orders (order_no, customer_name, customer_phone, photo_type_code, status,
@@ -339,8 +330,7 @@ function seedData() {
         .prepare("SELECT included_count FROM photo_types WHERE code = ?")
         .get(order.photo_type_code);
       const includedCount = pt ? pt.included_count : 0;
-      const sampleCount =
-        order.photo_type_code === "id_photo" ? 3 : includedCount + 5;
+      const sampleCount = getSampleCount(order.photo_type_code, includedCount);
       for (let i = 1; i <= sampleCount; i++) {
         const isSelected = i <= includedCount;
         insertSample.run(
@@ -348,9 +338,7 @@ function seedData() {
           `/samples/order_${orderId}_${i}.jpg`,
           isSelected ? 1 : 0,
           isSelected
-            ? order.photo_type_code === "id_photo"
-              ? d.print_copies || 4
-              : 1
+            ? getDefaultPrintCount(order.photo_type_code, d.print_copies)
             : 0,
         );
       }
