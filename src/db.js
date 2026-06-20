@@ -134,6 +134,12 @@ function initSchema() {
       db.exec(`ALTER TABLE orders ADD COLUMN ${col} ${def}`);
     }
   });
+
+  if (!orderCols.includes("manual_extra_count")) {
+    db.exec(
+      "ALTER TABLE orders ADD COLUMN manual_extra_count INTEGER NOT NULL DEFAULT 0",
+    );
+  }
 }
 
 module.exports = { db, initSchema };

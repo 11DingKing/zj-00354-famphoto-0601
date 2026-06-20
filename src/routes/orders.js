@@ -20,7 +20,12 @@ const STATUS_FLOW = {
   delivered: [],
 };
 
-const VALID_LOGISTICS_STATUSES = ["pending", "shipped", "in_transit", "delivered"];
+const VALID_LOGISTICS_STATUSES = [
+  "pending",
+  "shipped",
+  "in_transit",
+  "delivered",
+];
 
 function generateOrderNo() {
   const now = new Date();
@@ -40,7 +45,7 @@ function getOrderById(id) {
   const order = db
     .prepare(
       `
-    SELECT o.*, pt.name as photo_type_name, pt.extra_print_price, pt.included_count,
+    SELECT o.*, pt.name as photo_type_name, pt.base_cost, pt.extra_print_price, pt.included_count,
       od.spec, od.bg_color, od.print_copies, od.people_count, od.outfit_count,
       od.need_album, od.need_frame, od.album_price, od.frame_price
     FROM orders o
@@ -53,17 +58,57 @@ function getOrderById(id) {
   return order;
 }
 
-function calculateAmount(photoTypeCode, detail) {
-  const pt = db
-    .prepare("SELECT * FROM photo_types WHERE code = ?")
-    .get(photoTypeCode);
-  if (!pt) return { baseAmount: 0, extraPrintPrice: 0 };
+function recalculateOrderTotal(orderId) {
+  const order = getOrderById(orderId);
+  if (!order) return;
 
-  let baseAmount = pt.base_cost;
-  if (detail) {
-    baseAmount += (detail.album_price || 0) + (detail.frame_price || 0);
+  const baseAmount =
+    order.base_cost + (order.album_price || 0) + (order.frame_price || 0);
+
+  const samples = db
+    .prepare("SELECT * FROM sample_photos WHERE order_id = ?")
+    .all(orderId);
+
+  const includedCount = order.included_count || 0;
+  let selectedCount = 0;
+  let extraPrintFromSelection = 0;
+
+  samples.forEach((s) => {
+    if (s.is_selected) {
+      selectedCount++;
+      if (s.print_count > 1) {
+        extraPrintFromSelection += s.print_count - 1;
+      }
+    }
+  });
+
+  const selectionExtra = Math.max(0, selectedCount - includedCount);
+  const selectionExtraCount = selectionExtra + extraPrintFromSelection;
+  const manualExtra = order.manual_extra_count || 0;
+  const totalExtraCount = selectionExtraCount + manualExtra;
+  const extraAmount = totalExtraCount * order.extra_print_price;
+  const totalAmount = baseAmount + extraAmount;
+
+  let paidAmount = order.paid_amount;
+  if (paidAmount > totalAmount) {
+    paidAmount = totalAmount;
   }
-  return { baseAmount, extraPrintPrice: pt.extra_print_price };
+
+  db.prepare(
+    `
+    UPDATE orders SET
+      base_amount = ?, extra_print_count = ?, extra_amount = ?, total_amount = ?,
+      paid_amount = ?, updated_at = datetime('now', 'localtime')
+    WHERE id = ?
+  `,
+  ).run(
+    baseAmount,
+    totalExtraCount,
+    extraAmount,
+    totalAmount,
+    paidAmount,
+    orderId,
+  );
 }
 
 router.get("/", (req, res) => {
@@ -168,7 +213,9 @@ router.post("/", (req, res) => {
   }
 
   if (delivery_method === "delivery" && !delivery_address) {
-    return res.status(400).json({ code: 1, message: "寄送订单必须填写寄送地址" });
+    return res
+      .status(400)
+      .json({ code: 1, message: "寄送订单必须填写寄送地址" });
   }
 
   const pt = db
@@ -178,7 +225,8 @@ router.post("/", (req, res) => {
     return res.status(400).json({ code: 1, message: "照片类型不存在" });
   }
 
-  const { baseAmount } = calculateAmount(photo_type_code, detail);
+  const d = detail || {};
+  const baseAmount = pt.base_cost + (d.album_price || 0) + (d.frame_price || 0);
 
   const tx = db.transaction(() => {
     const orderNo = generateOrderNo();
@@ -206,7 +254,6 @@ router.post("/", (req, res) => {
 
     const orderId = info.lastInsertRowid;
 
-    const d = detail || {};
     db.prepare(
       `
       INSERT INTO order_details (order_id, spec, bg_color, print_copies,
@@ -281,7 +328,12 @@ router.put("/:id/status", (req, res) => {
         db.prepare(
           `INSERT INTO order_logs (order_id, from_status, to_status, remark)
            VALUES (?, ?, ?, ?)`,
-        ).run(orderId, order.status, status, `产品制作完成，生成取件码：${pickupCode}`);
+        ).run(
+          orderId,
+          order.status,
+          status,
+          `产品制作完成，生成取件码：${pickupCode}`,
+        );
       } else {
         sets += ", logistics_status = 'pending'";
         db.prepare(
@@ -304,7 +356,8 @@ router.put("/:id/status", (req, res) => {
         orderId,
         order.status,
         status,
-        remark || (order.delivery_method === "pickup" ? "客户已取件" : "客户已签收"),
+        remark ||
+          (order.delivery_method === "pickup" ? "客户已取件" : "客户已签收"),
       );
     } else {
       db.prepare(
@@ -313,17 +366,10 @@ router.put("/:id/status", (req, res) => {
       ).run(orderId, order.status, status, remark || null);
     }
 
-    if (status !== "to_pickup" && status !== "delivered") {
-      db.prepare(`UPDATE orders SET status = ?, ${sets} WHERE id = ?`).run(
-        ...params,
-        orderId,
-      );
-    } else {
-      db.prepare(`UPDATE orders SET status = ?, ${sets} WHERE id = ?`).run(
-        ...params,
-        orderId,
-      );
-    }
+    db.prepare(`UPDATE orders SET status = ?, ${sets} WHERE id = ?`).run(
+      ...params,
+      orderId,
+    );
   });
 
   try {
@@ -354,7 +400,9 @@ router.post("/:id/ship", (req, res) => {
   }
 
   if (!tracking_no || !shipping_company) {
-    return res.status(400).json({ code: 1, message: "快递单号和快递公司为必填项" });
+    return res
+      .status(400)
+      .json({ code: 1, message: "快递单号和快递公司为必填项" });
   }
 
   const tx = db.transaction(() => {
@@ -379,8 +427,7 @@ router.post("/:id/ship", (req, res) => {
       orderId,
       order.status,
       order.status,
-      remark ||
-        `已发货：${shipping_company}，单号：${tracking_no}`,
+      remark || `已发货：${shipping_company}，单号：${tracking_no}`,
     );
   });
 
@@ -419,7 +466,10 @@ router.put("/:id/logistics", (req, res) => {
         ", received_at = datetime('now', 'localtime'), status = 'delivered', delivery_date = datetime('now', 'localtime')";
     }
 
-    db.prepare(`UPDATE orders SET ${sets} WHERE id = ?`).run(...params, orderId);
+    db.prepare(`UPDATE orders SET ${sets} WHERE id = ?`).run(
+      ...params,
+      orderId,
+    );
 
     const statusLabel = {
       pending: "待发货",
@@ -463,7 +513,9 @@ router.post("/:id/receive", (req, res) => {
   }
 
   if (order.logistics_status === "pending") {
-    return res.status(400).json({ code: 1, message: "该订单尚未发货，无法签收" });
+    return res
+      .status(400)
+      .json({ code: 1, message: "该订单尚未发货，无法签收" });
   }
 
   if (order.status === "delivered") {
@@ -512,13 +564,13 @@ router.post("/:id/generate-pickup-code", (req, res) => {
   }
 
   if (order.status !== "to_pickup" && order.status !== "producing") {
-    return res
-      .status(400)
-      .json({ code: 1, message: "当前状态不可生成取件码" });
+    return res.status(400).json({ code: 1, message: "当前状态不可生成取件码" });
   }
 
   if (order.status === "delivered") {
-    return res.status(400).json({ code: 1, message: "订单已完成，无需生成取件码" });
+    return res
+      .status(400)
+      .json({ code: 1, message: "订单已完成，无需生成取件码" });
   }
 
   const pickupCode = generatePickupCode();
@@ -543,7 +595,10 @@ router.post("/:id/generate-pickup-code", (req, res) => {
 
   try {
     tx();
-    res.json({ code: 0, data: { pickup_code: pickupCode, order: getOrderById(orderId) } });
+    res.json({
+      code: 0,
+      data: { pickup_code: pickupCode, order: getOrderById(orderId) },
+    });
   } catch (e) {
     res.status(500).json({ code: 1, message: e.message });
   }
@@ -597,7 +652,12 @@ router.post("/:id/verify-pickup", (req, res) => {
       INSERT INTO order_logs (order_id, from_status, to_status, remark)
       VALUES (?, ?, ?, ?)
     `,
-    ).run(orderId, order.status, "delivered", remark || "取件码核销成功，客户已取件");
+    ).run(
+      orderId,
+      order.status,
+      "delivered",
+      remark || "取件码核销成功，客户已取件",
+    );
   });
 
   try {
@@ -653,42 +713,20 @@ router.put("/:id/select", (req, res) => {
     return res.status(404).json({ code: 1, message: "订单不存在" });
   }
 
-  if (order.status !== "selecting" && order.status !== "producing") {
-    return res.status(400).json({ code: 1, message: "当前状态不可选片" });
+  if (order.status !== "selecting") {
+    return res
+      .status(400)
+      .json({ code: 1, message: "订单已进入制作阶段，不可修改选片加印" });
   }
 
-  const includedCount = order.included_count || 0;
-  const extraPrintPrice = order.extra_print_price;
-
   const tx = db.transaction(() => {
-    let totalSelected = 0;
-    let extraPrintCount = 0;
-
     selections.forEach((sel) => {
       db.prepare(
         "UPDATE sample_photos SET is_selected = ?, print_count = ? WHERE id = ? AND order_id = ?",
       ).run(sel.selected ? 1 : 0, sel.print_count || 0, sel.id, orderId);
-
-      if (sel.selected) {
-        totalSelected++;
-        if (sel.print_count > 1) {
-          extraPrintCount += sel.print_count - 1;
-        }
-      }
     });
 
-    const extraPhotos = Math.max(0, totalSelected - includedCount);
-    const totalExtraCount = extraPhotos + extraPrintCount;
-    const extraAmount = totalExtraCount * extraPrintPrice;
-    const totalAmount = order.base_amount + extraAmount;
-
-    db.prepare(
-      `
-      UPDATE orders SET extra_print_count = ?, extra_amount = ?, total_amount = ?,
-        updated_at = datetime('now', 'localtime')
-      WHERE id = ?
-    `,
-    ).run(totalExtraCount, extraAmount, totalAmount, orderId);
+    recalculateOrderTotal(orderId);
   });
 
   try {
@@ -708,49 +746,37 @@ router.post("/:id/extra", (req, res) => {
     return res.status(404).json({ code: 1, message: "订单不存在" });
   }
 
-  if (order.status !== "selecting" && order.status !== "producing") {
-    return res.status(400).json({ code: 1, message: "当前状态不可追加服务" });
+  if (order.status !== "selecting") {
+    return res
+      .status(400)
+      .json({ code: 1, message: "订单已进入制作阶段，不可追加服务" });
   }
 
   const tx = db.transaction(() => {
-    let addExtraCount = 0;
-    let addAlbumPrice = 0;
-    let addFramePrice = 0;
-
     if (extra_items) {
       if (extra_items.extra_print_count) {
-        addExtraCount = extra_items.extra_print_count;
+        db.prepare(
+          "UPDATE orders SET manual_extra_count = manual_extra_count + ? WHERE id = ?",
+        ).run(extra_items.extra_print_count, orderId);
       }
       if (extra_items.album_price) {
-        addAlbumPrice = extra_items.album_price;
         db.prepare(
           "UPDATE order_details SET need_album = 1, album_price = album_price + ? WHERE order_id = ?",
-        ).run(addAlbumPrice, orderId);
+        ).run(extra_items.album_price, orderId);
       }
       if (extra_items.frame_price) {
-        addFramePrice = extra_items.frame_price;
         db.prepare(
           "UPDATE order_details SET need_frame = 1, frame_price = frame_price + ? WHERE order_id = ?",
-        ).run(addFramePrice, orderId);
+        ).run(extra_items.frame_price, orderId);
       }
       if (extra_items.spec_change_price) {
-        addAlbumPrice += extra_items.spec_change_price;
+        db.prepare(
+          "UPDATE order_details SET album_price = album_price + ? WHERE order_id = ?",
+        ).run(extra_items.spec_change_price, orderId);
       }
     }
 
-    const newExtraCount = order.extra_print_count + addExtraCount;
-    const newExtraAmount = newExtraCount * order.extra_print_price;
-    const newBaseAmount = order.base_amount + addAlbumPrice + addFramePrice;
-    const newTotal = newBaseAmount + newExtraAmount;
-
-    db.prepare(
-      `
-      UPDATE orders SET
-        base_amount = ?, extra_print_count = ?, extra_amount = ?, total_amount = ?,
-        updated_at = datetime('now', 'localtime')
-      WHERE id = ?
-    `,
-    ).run(newBaseAmount, newExtraCount, newExtraAmount, newTotal, orderId);
+    recalculateOrderTotal(orderId);
 
     db.prepare(
       `
@@ -781,7 +807,21 @@ router.put("/:id/pay", (req, res) => {
     return res.status(404).json({ code: 1, message: "订单不存在" });
   }
 
-  const newPaid = Math.min(order.paid_amount + amount, order.total_amount);
+  const remaining = order.total_amount - order.paid_amount;
+  if (remaining <= 0) {
+    return res
+      .status(400)
+      .json({ code: 1, message: "订单已全额支付，无需再付" });
+  }
+
+  if (amount > remaining) {
+    return res.status(400).json({
+      code: 1,
+      message: `支付金额超出剩余应付，剩余应付：${remaining}`,
+    });
+  }
+
+  const newPaid = order.paid_amount + amount;
 
   db.prepare(
     `
